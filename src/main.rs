@@ -54,6 +54,26 @@ enum ConfigError {
     Io(#[from] std::io::Error),
 }
 
+#[derive(Debug)]
+enum TokenKind {
+    Equal,
+    Newline,
+    Str(String),
+    Int(i64),
+    Floaf(f64),
+    Comment(String),
+    Boolean(bool),
+    Identifier(String),
+    TableHeader(String),
+}
+
+#[derive(Debug)]
+struct SpannedToken {
+    kind: TokenKind,
+    line: usize,
+    col: usize,
+}
+
 fn main() {
     todo!();
 }
