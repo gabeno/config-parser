@@ -466,6 +466,16 @@ fn display(value: &TomlValue) -> String {
     }
 }
 
+fn toml_type_name(value: &TomlValue) -> &'static str {
+    match value {
+        TomlValue::String(_) => "string",
+        TomlValue::Integer(_) => "integer",
+        TomlValue::Float(_) => "float",
+        TomlValue::Boolean(_) => "boolean",
+        TomlValue::Table(_) => "table",
+    }
+}
+
 struct Parser {
     tokens: Vec<SpannedToken>,
     pos: usize,
@@ -1004,5 +1014,29 @@ fn run(config_path: &str, schema_path: &str) -> Result<(), Vec<ConfigError>> {
 }
 
 fn main() {
-    todo!();
+    let args: Vec<String> = std::env::args().collect();
+
+    let (config_path, schema_path) = if args.len() >= 3 {
+        (args[1].clone(), args[2].clone())
+    } else {
+        (
+            String::from("examples/valid_config.toml"),
+            String::from("examples/schema.toml"),
+        )
+    };
+
+    match run(&config_path, &schema_path) {
+        Ok(()) => {}
+        Err(errors) => {
+            let source = match fs::read_to_string(&config_path) {
+                Ok(s) => s,
+                Err(_) => String::new(),
+            };
+            for err in &errors {
+                eprintln!("{}", format_error(err, &source));
+                eprintln!();
+            }
+            std::process::exit(1);
+        }
+    }
 }
