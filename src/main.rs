@@ -1,3 +1,4 @@
+use std::fs;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -49,7 +50,7 @@ enum ConfigError {
         max: i64,
     },
     #[error("unknown key '{key}' at line {line}")]
-    UnkownKey { key: String, line: usize },
+    UnknownKey { key: String, line: usize },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -333,6 +334,97 @@ impl Lexer {
             col: start_col,
         })
     }
+
+    fn tokenize(&mut self) -> Result<Vec<SpannedToken>, ConfigError> {
+        let mut tokens = Vec::new();
+
+        while let Some(c) = self.current() {
+            match c {
+                b' ' | b'\t' | b'\r' => {
+                    self.advance();
+                }
+                b'\n' => {
+                    tokens.push(SpannedToken {
+                        kind: TokenKind::Newline,
+                        line: self.line,
+                        col: self.col,
+                    });
+                    self.advance();
+                }
+                b'#' => {
+                    let comment = self.read_comment()?;
+                    tokens.push(SpannedToken {
+                        kind: TokenKind::Comment(comment),
+                        line: self.line,
+                        col: self.col,
+                    });
+                }
+                b'[' => {
+                    let (key, line, col) = self.read_table_header()?;
+                    tokens.push(SpannedToken {
+                        kind: TokenKind::TableHeader(key),
+                        line,
+                        col,
+                    });
+                }
+                b'=' => {
+                    tokens.push(SpannedToken {
+                        kind: TokenKind::Equal,
+                        line: self.line,
+                        col: self.col,
+                    });
+                    self.advance();
+                }
+                b'"' => {
+                    let (s, line, col) = self.read_string()?;
+                    tokens.push(SpannedToken {
+                        kind: TokenKind::Str(s),
+                        line,
+                        col,
+                    });
+                }
+                b'0'..=b'9' | b'-' if !is_alpha(self.peek().unwrap_or(b'\0')) => {
+                    let (tok, line, col) = self.read_number()?;
+                    tokens.push(SpannedToken {
+                        kind: tok,
+                        line,
+                        col,
+                    });
+                }
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                    let (word, line, col) = self.read_identifier();
+                    tokens.push(SpannedToken {
+                        kind: match word.as_str() {
+                            "true" => TokenKind::Boolean(true),
+                            "false" => TokenKind::Boolean(false),
+                            other => TokenKind::Identifier(other.to_string()),
+                        },
+                        line,
+                        col,
+                    });
+                }
+                _ => {
+                    let found = (c as char).to_string();
+                    return Err(ConfigError::UnexpectedCharacter {
+                        line: self.line,
+                        col: self.col,
+                        expected: "valid TOML syntax".to_string(),
+                        found,
+                    });
+                }
+            }
+        }
+
+        Ok(tokens)
+    }
+
+    fn peek(&self) -> Option<u8> {
+        if self.pos + 1 < self.input.len() {
+            Some(self.input[self.pos + 1])
+        } else {
+            None
+        }
+    }
 }
 
 fn is_alpha(b: u8) -> bool {
@@ -352,7 +444,7 @@ enum TomlValue {
     Table(Vec<(String, TomlValue)>),
 }
 
-fn dispaly(value: &TomlValue) -> String {
+fn display(value: &TomlValue) -> String {
     match value {
         TomlValue::String(s) => format!("\"{}\"", s),
         TomlValue::Integer(n) => format!("{}", n),
@@ -365,7 +457,7 @@ fn dispaly(value: &TomlValue) -> String {
                 if !first {
                     result.push_str(", ");
                 }
-                result.push_str(&format!("{}: {}", k, dispaly(v)));
+                result.push_str(&format!("{}: {}", k, display(v)));
                 first = false;
             }
             result.push('}');
@@ -401,7 +493,7 @@ impl Parser {
         }
     }
 
-    fn parser(&mut self) -> Result<TomlValue, ConfigError> {
+    fn parse(&mut self) -> Result<TomlValue, ConfigError> {
         let mut pairs: Vec<(String, TomlValue)> = Vec::new();
 
         while let Some(token) = self.current() {
@@ -712,6 +804,203 @@ fn flatten_table(table: &TomlValue, prefix: &str) -> Vec<(String, TomlValue)> {
         }
     }
     result
+}
+
+fn validate(config: &TomlValue, schema: &Schema, source: &str) -> Result<(), Vec<ConfigError>> {
+    let mut errors = Vec::new();
+
+    let flat_config = flatten_table(config, "");
+
+    for (key, field) in schema {
+        let mut found_value: Option<&TomlValue> = None;
+        for (k, v) in &flat_config {
+            if k == key {
+                found_value = Some(v);
+                break;
+            }
+        }
+
+        match found_value {
+            None => {
+                if field.required {
+                    match &field.default {
+                        Some(_) => {}
+                        None => {
+                            errors.push(ConfigError::MissingRequiredKey { key: key.clone() });
+                        }
+                    }
+                }
+            }
+            Some(value) => {
+                let type_matches = match (&field.field_type, value) {
+                    (FieldType::String, TomlValue::String(_)) => true,
+                    (FieldType::Integer, TomlValue::Integer(_)) => true,
+                    (FieldType::Float, TomlValue::Float(_)) => true,
+                    (FieldType::Float, TomlValue::Integer(_)) => true,
+                    (FieldType::Boolean, TomlValue::Boolean(_)) => true,
+                    _ => false,
+                };
+
+                if !type_matches {
+                    let line = find_line_for_key(source, key);
+                    errors.push(ConfigError::SchemaViolation {
+                        line,
+                        key: key.clone(),
+                        expected: field.field_type.name().to_string(),
+                        found: toml_type_name(value).to_string(),
+                    });
+                }
+
+                if let (TomlValue::Integer(n), Some(min)) = (value, field.min) {
+                    if *n < min {
+                        errors.push(ConfigError::ValueOutOfRange {
+                            key: key.clone(),
+                            value: n.to_string(),
+                            min,
+                            max: field.max.unwrap_or(0),
+                        });
+                    }
+                }
+
+                if let (TomlValue::Integer(n), Some(max)) = (value, field.max) {
+                    if *n > max {
+                        errors.push(ConfigError::ValueOutOfRange {
+                            key: key.clone(),
+                            value: n.to_string(),
+                            min: field.min.unwrap_or(0),
+                            max,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    for (key, _) in &flat_config {
+        let mut is_known = false;
+        for (k, _) in schema {
+            if k == key {
+                is_known = true;
+                break;
+            }
+        }
+        if !is_known {
+            let line = find_line_for_key(source, key);
+            errors.push(ConfigError::UnknownKey {
+                key: key.clone(),
+                line,
+            });
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+fn find_line_for_key(source: &str, target_key: &str) -> usize {
+    let short_key = if target_key.contains('.') {
+        let mut parts = target_key.rsplit('.');
+        match parts.next() {
+            Some(k) => k,
+            None => target_key,
+        }
+    } else {
+        target_key
+    };
+
+    for (i, line) in source.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || trimmed.starts_with('[') || trimmed.is_empty() {
+            continue;
+        }
+        if let Some(eq_pos) = trimmed.find('=') {
+            let key_part = trimmed[..eq_pos].trim();
+            if key_part == short_key {
+                return i + 1;
+            }
+        }
+    }
+    0
+}
+
+fn format_error(err: &ConfigError, source: &str) -> String {
+    let line_num = match err {
+        ConfigError::UnexpectedCharacter { line, .. } => *line,
+        ConfigError::UnterminatedString { line, .. } => *line,
+        ConfigError::InvalidNumber { line, .. } => *line,
+        ConfigError::ExpectedToken { line, .. } => *line,
+        ConfigError::MissingValue { line, .. } => *line,
+        ConfigError::SchemaViolation { line, .. } => *line,
+        ConfigError::UnknownKey { line, .. } => *line,
+        _ => 0,
+    };
+
+    if line_num == 0 {
+        return format!("Error: {}", err);
+    }
+
+    let lines: Vec<&str> = source.lines().collect();
+    let line_content = match lines.get(line_num - 1) {
+        Some(l) => *l,
+        None => "",
+    };
+
+    format!(
+        "Error: {}\n   |\n{:>2} | {}\n   |",
+        err, line_num, line_content
+    )
+}
+
+fn run(config_path: &str, schema_path: &str) -> Result<(), Vec<ConfigError>> {
+    let config_source = match fs::read_to_string(config_path) {
+        Ok(s) => s,
+        Err(e) => return Err(vec![ConfigError::from(e)]),
+    };
+    let schema_source = match fs::read_to_string(schema_path) {
+        Ok(s) => s,
+        Err(e) => return Err(vec![ConfigError::from(e)]),
+    };
+
+    let mut config_lexer = Lexer::new(&config_source);
+    let config_tokens = match config_lexer.tokenize() {
+        Ok(tokens) => tokens,
+        Err(e) => return Err(vec![e]),
+    };
+    let mut config_parser = Parser::new(config_tokens);
+    let config_value = match config_parser.parse() {
+        Ok(v) => v,
+        Err(e) => return Err(vec![e]),
+    };
+
+    let mut schema_lexer = Lexer::new(&schema_source);
+    let schema_tokens = match schema_lexer.tokenize() {
+        Ok(tokens) => tokens,
+        Err(e) => return Err(vec![e]),
+    };
+    let mut schema_parser = Parser::new(schema_tokens);
+    let schema_value = match schema_parser.parse() {
+        Ok(v) => v,
+        Err(e) => return Err(vec![e]),
+    };
+
+    let schema = match parse_schema(&schema_value) {
+        Ok(s) => s,
+        Err(e) => return Err(vec![e]),
+    };
+
+    validate(&config_value, &schema, &config_source)?;
+
+    println!("Config is valid!");
+    println!();
+    println!("Parsed config:");
+    for (key, value) in flatten_table(&config_value, "") {
+        println!("  {} = {}", key, display(&value));
+    }
+
+    Ok(())
 }
 
 fn main() {
