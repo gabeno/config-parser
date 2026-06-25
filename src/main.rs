@@ -343,6 +343,7 @@ fn is_digit(b: u8) -> bool {
     b.is_ascii_digit()
 }
 
+#[derive(Debug, Clone)]
 enum TomlValue {
     String(String),
     Integer(i64),
@@ -555,6 +556,162 @@ impl Parser {
             }),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+enum FieldType {
+    String,
+    Integer,
+    Float,
+    Boolean,
+}
+
+impl FieldType {
+    fn from_str(s: &str) -> Option<FieldType> {
+        match s {
+            "string" => Some(FieldType::String),
+            "integer" => Some(FieldType::Integer),
+            "float" => Some(FieldType::Float),
+            "boolean" => Some(FieldType::Boolean),
+            _ => None,
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            FieldType::String => "string",
+            FieldType::Integer => "integer",
+            FieldType::Float => "float",
+            FieldType::Boolean => "boolean",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FieldSchema {
+    field_type: FieldType,
+    required: bool,
+    default: Option<TomlValue>,
+    min: Option<i64>,
+    max: Option<i64>,
+}
+
+type Schema = Vec<(String, FieldSchema)>;
+
+fn parse_schema(value: &TomlValue) -> Result<Schema, ConfigError> {
+    let mut schema = Vec::new();
+    let table = match value {
+        TomlValue::Table(pairs) => pairs,
+        _ => {
+            return Err(ConfigError::UnexpectedCharacter {
+                line: 0,
+                col: 0,
+                expected: "table".to_string(),
+                found: "non-table value".to_string(),
+            });
+        }
+    };
+
+    for (key, val) in table {
+        let inner = match val {
+            TomlValue::Table(pairs) => pairs,
+            _ => continue,
+        };
+
+        let mut field_type = FieldType::String;
+        let mut required = false;
+        let mut default_val: Option<TomlValue> = None;
+        let mut min_val: Option<i64> = None;
+        let mut max_val: Option<i64> = None;
+
+        for (field_name, field_val) in inner {
+            match field_name.as_str() {
+                "type" => {
+                    let type_str = match field_val {
+                        TomlValue::String(s) => s.clone(),
+                        _ => String::new(),
+                    };
+                    let ft = FieldType::from_str(&type_str);
+                    match ft {
+                        Some(t) => field_type = t,
+                        None => {
+                            return Err(ConfigError::SchemaViolation {
+                                line: 0,
+                                key: key.clone(),
+                                expected: "valid type (string, integer, float, boolean)"
+                                    .to_string(),
+                                found: type_str,
+                            });
+                        }
+                    }
+                }
+                "required" => {
+                    required = match field_val {
+                        TomlValue::Boolean(b) => *b,
+                        _ => false,
+                    };
+                }
+                "default" => {
+                    default_val = Some(field_val.clone());
+                }
+                "min" => {
+                    min_val = match field_val {
+                        TomlValue::Integer(n) => Some(*n),
+                        _ => None,
+                    };
+                }
+                "max" => {
+                    max_val = match field_val {
+                        TomlValue::Integer(n) => Some(*n),
+                        _ => None,
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        schema.push((
+            key.clone(),
+            FieldSchema {
+                field_type,
+                required,
+                default: default_val,
+                min: min_val,
+                max: max_val,
+            },
+        ));
+    }
+
+    Ok(schema)
+}
+
+fn flatten_table(table: &TomlValue, prefix: &str) -> Vec<(String, TomlValue)> {
+    let pairs = match table {
+        TomlValue::Table(pairs) => pairs,
+        _ => return vec![],
+    };
+
+    let mut result = Vec::new();
+    for (key, value) in pairs {
+        let full_key = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{}.{}", prefix, key)
+        };
+
+        match value {
+            TomlValue::Table(_) => {
+                let nested = flatten_table(value, &full_key);
+                for item in nested {
+                    result.push(item);
+                }
+            }
+            _ => {
+                result.push((full_key, value.clone()));
+            }
+        }
+    }
+    result
 }
 
 fn main() {
